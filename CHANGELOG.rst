@@ -1,6 +1,13 @@
 Changelog
 ---------
 
+3.27.0 (unreleased)
++++++++++++++++++++
+
+Features:
+
+- Add ``publish_paths`` keyword argument to `Schema.dump <marshmallow.Schema.dump>` and `Schema.dumps <marshmallow.Schema.dumps>` for field-scoped external serialization. Paths are matched level by level against dump output keys (``data_key`` aware, with dots treated as literal key characters), traverse `Nested <marshmallow.fields.Nested>` and `List <marshmallow.fields.List>` of `Nested` fields (applying to every list item), and may end only at exact `String <marshmallow.fields.String>`, `Integer <marshmallow.fields.Integer>`, or `Boolean <marshmallow.fields.Boolean>` fields. The root and every traversed sub-schema must not define ``pre_dump`` or ``post_dump(pass_original=True)`` hooks. Invalid paths, field types, or hook configurations raise `ValueError` before any input value is read or serialization hook runs. Omitted or ``None`` ``publish_paths`` preserves the previous full serialization behavior.
+
 3.26.2 (2025-12-19)
 ++++++++++++++++++
 

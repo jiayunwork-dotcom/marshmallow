@@ -257,6 +257,147 @@ class SchemaOpts:
         self.many = getattr(meta, "many", False)
 
 
+#: One entry of ``publish_paths``: a non-empty tuple of non-empty output keys.
+PublishPath = tuple[str, ...]
+#: The ``publish_paths`` argument of `Schema.dump` and `Schema.dumps`.
+PublishPaths = list[PublishPath]
+
+#: Per-level filtering plan. Maps an output key (``data_key`` when set,
+#: otherwise the field name) to either ``None`` for a permitted scalar leaf
+#: or to the plan of the schema reached through a `Nested` / `List(Nested)`
+#: field. Plans are built fresh for every publish call and are never mutated
+#: while serializing, so concurrent calls on one schema stay isolated.
+_PublishPlan = dict[str, typing.Optional["_PublishPlan"]]
+
+#: The only field types that may be the final segment of a publish path.
+#: Exact classes only: subclasses such as `fields.UUID` or `fields.Email`
+#: are not accepted.
+_PUBLISH_LEAF_TYPES: tuple[type[ma_fields.Field], ...] = (
+    ma_fields.String,
+    ma_fields.Integer,
+    ma_fields.Boolean,
+)
+
+
+def _publish_output_key(field_name: str, field_obj: ma_fields.Field) -> str:
+    """Return the output key a field uses in ``dump``."""
+    return field_obj.data_key if field_obj.data_key is not None else field_name
+
+
+def _publish_container_schema(field_obj: ma_fields.Field) -> Schema | None:
+    """Return the child schema traversed by a path segment, if the field is
+    a `Nested` or a `List` of `Nested`."""
+    if isinstance(field_obj, ma_fields.Nested):
+        return field_obj.schema
+    if isinstance(field_obj, ma_fields.List) and isinstance(
+        field_obj.inner, ma_fields.Nested
+    ):
+        return field_obj.inner.schema
+    return None
+
+
+def _ensure_publish_hooks_allowed(schema: Schema, path: PublishPath) -> None:
+    """Reject hook configurations that could read unpublished input or run
+    before the field filter is applied."""
+    if schema._hooks.get(PRE_DUMP):  # noqa: SLF001
+        raise ValueError(
+            "publish_paths is not supported for "
+            f"{schema!r}: it defines one or more pre_dump hooks."
+        )
+    for hook_name, _hook_many, hook_kwargs in schema._hooks.get(  # noqa: SLF001
+        POST_DUMP, ()
+    ):
+        if hook_kwargs.get("pass_original"):
+            raise ValueError(
+                "publish_paths is not supported for "
+                f"{schema!r}: post_dump hook {hook_name!r} uses "
+                "pass_original=True."
+            )
+
+
+def _resolve_publish_path(
+    schema: Schema,
+    path: PublishPath,
+    index: int,
+    plan: _PublishPlan,
+) -> None:
+    """Resolve one path segment against ``schema`` and merge it into ``plan``.
+
+    Validation is purely configuration-based: no input object is read.
+    """
+    _ensure_publish_hooks_allowed(schema, path)
+    segment = path[index]
+    fields_by_key = {
+        _publish_output_key(field_name, field_obj): field_obj
+        for field_name, field_obj in schema.dump_fields.items()
+    }
+    try:
+        field_obj = fields_by_key[segment]
+    except KeyError:
+        raise ValueError(
+            f"Invalid publish path {path!r}: segment {segment!r} does not "
+            f"match any output key of {schema!r}."
+        ) from None
+
+    if index == len(path) - 1:
+        if type(field_obj) not in _PUBLISH_LEAF_TYPES:
+            raise ValueError(
+                f"Invalid publish path {path!r}: the final segment {segment!r} "
+                f"resolves to {field_obj.__class__.__name__}, which is not "
+                "exactly one of fields.String, fields.Integer, or "
+                "fields.Boolean."
+            )
+        plan[segment] = None
+        return
+
+    child_schema = _publish_container_schema(field_obj)
+    if child_schema is None:
+        raise ValueError(
+            f"Invalid publish path {path!r}: segment {segment!r} is neither a "
+            "Nested field nor a List of Nested fields, so the path cannot "
+            "continue through it."
+        )
+    child_plan = plan.get(segment)
+    if not isinstance(child_plan, dict):
+        child_plan = {}
+        plan[segment] = child_plan
+    _resolve_publish_path(child_schema, path, index + 1, child_plan)
+
+
+def _build_publish_plan(schema: Schema, paths: typing.Any) -> _PublishPlan:
+    """Validate ``paths`` and return the merged per-call filtering plan.
+
+    Raises `ValueError` for any malformed path, unknown/non-leaf segment,
+    disallowed terminal field type, or forbidden hook on the root schema or
+    any schema traversed by the paths.
+    """
+    if not isinstance(paths, list) or len(paths) == 0:
+        raise ValueError(
+            "publish_paths must be a non-empty list of non-empty tuples, "
+            "each containing only non-empty string segments."
+        )
+    plan: _PublishPlan = {}
+    seen: set[PublishPath] = set()
+    for path in paths:
+        if not isinstance(path, tuple) or len(path) == 0:
+            raise ValueError(
+                "Each publish path must be a non-empty tuple of non-empty "
+                f"strings; got {path!r}."
+            )
+        for segment in path:
+            if not isinstance(segment, str) or len(segment) == 0:
+                raise ValueError(
+                    "Each segment of a publish path must be a non-empty "
+                    f"string; got {segment!r} in path {path!r}."
+                )
+        # Duplicate paths contribute to the plan only once.
+        if path in seen:
+            continue
+        seen.add(path)
+        _resolve_publish_path(schema, path, 0, plan)
+    return plan
+
+
 class Schema(base.SchemaABC, metaclass=SchemaMeta):
     """Base schema class with which to define schemas.
 
@@ -575,31 +716,73 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             return error.valid_data or missing
         return value
 
-    def _serialize(self, obj: typing.Any, *, many: bool = False):
+    def _serialize(
+        self,
+        obj: typing.Any,
+        *,
+        many: bool = False,
+        _publish_plan: _PublishPlan | None = None,
+    ):
         """Serialize ``obj``.
 
         :param obj: The object(s) to serialize.
         :param many: `True` if ``data`` should be serialized as a collection.
+        :param _publish_plan: Internal field allowlist for a publish call.
+            When ``None`` (the default), all dump fields are serialized using
+            the regular code path.
         :return: A dictionary of the serialized data
         """
         if many and obj is not None:
-            return [self._serialize(d, many=False) for d in obj]
+            return [
+                self._serialize(d, many=False, _publish_plan=_publish_plan) for d in obj
+            ]
         ret = self.dict_class()
         for attr_name, field_obj in self.dump_fields.items():
-            value = field_obj.serialize(attr_name, obj, accessor=self.get_attribute)
+            key = _publish_output_key(attr_name, field_obj)
+            if _publish_plan is None:
+                value = field_obj.serialize(attr_name, obj, accessor=self.get_attribute)
+            else:
+                # Publish mode: only allowlisted fields (and the ancestor
+                # container fields leading to them) are read and serialized.
+                if key not in _publish_plan:
+                    continue
+                value = field_obj.serialize(
+                    attr_name,
+                    obj,
+                    accessor=self.get_attribute,
+                    _publish_plan=_publish_plan[key],
+                )
             if value is missing:
                 continue
-            key = field_obj.data_key if field_obj.data_key is not None else attr_name
             ret[key] = value
         return ret
 
-    def dump(self, obj: typing.Any, *, many: bool | None = None):
+    def dump(
+        self,
+        obj: typing.Any,
+        *,
+        many: bool | None = None,
+        publish_paths: PublishPaths | None = None,
+        _publish_plan: _PublishPlan | None = None,
+    ):
         """Serialize an object to native Python data types according to this
         Schema's fields.
 
         :param obj: The object to serialize.
         :param many: Whether to serialize `obj` as a collection. If `None`, the value
             for `self.many` is used.
+        :param publish_paths: Optional non-empty list of non-empty tuples of
+            output-key segments selecting the fields to include in an
+            external/publish serialization. Each path is matched level by
+            level against the output keys actually used by dump (``data_key``
+            takes precedence over the field name; dots inside a segment are
+            literal key characters). Intermediate segments must be `Nested`
+            or `List` of `Nested` fields; the final segment must be exactly a
+            `fields.String`, `fields.Integer`, or `fields.Boolean` field.
+            When omitted or ``None``, all fields are serialized as usual.
+            Configuration is validated before any input value is read or any
+            dump hook runs; invalid paths, field types, or forbidden hooks
+            raise `ValueError`.
         :return: Serialized data
 
         .. versionadded:: 1.0.0
@@ -609,8 +792,15 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             if ``obj`` is invalid.
         .. versionchanged:: 3.0.0rc9
             Validation no longer occurs upon serialization.
+        .. versionadded:: 3.27.0
+            Add ``publish_paths`` for field-scoped external serialization.
         """
         many = self.many if many is None else bool(many)
+        if publish_paths is not None:
+            # Validate the complete allowlist against the schema tree before
+            # touching ``obj`` or invoking any serialization hook.
+            _publish_plan = _build_publish_plan(self, publish_paths)
+
         if self._hooks[PRE_DUMP]:
             processed_obj = self._invoke_dump_processors(
                 PRE_DUMP, obj, many=many, original_data=obj
@@ -618,7 +808,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         else:
             processed_obj = obj
 
-        result = self._serialize(processed_obj, many=many)
+        result = self._serialize(processed_obj, many=many, _publish_plan=_publish_plan)
 
         if self._hooks[POST_DUMP]:
             result = self._invoke_dump_processors(
@@ -627,12 +817,24 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
 
         return result
 
-    def dumps(self, obj: typing.Any, *args, many: bool | None = None, **kwargs):
+    def dumps(
+        self,
+        obj: typing.Any,
+        *args: typing.Any,
+        many: bool | None = None,
+        publish_paths: PublishPaths | None = None,
+        **kwargs: typing.Any,
+    ):
         """Same as :meth:`dump`, except return a JSON-encoded string.
 
         :param obj: The object to serialize.
         :param many: Whether to serialize `obj` as a collection. If `None`, the value
             for `self.many` is used.
+        :param publish_paths: Optional field allowlist forwarded to
+            :meth:`dump`; see :meth:`dump` for the path format and
+            validation rules. The filtered result is rendered with this
+            Schema's configured ``render_module`` exactly as in a regular
+            ``dumps`` call.
         :return: A ``json`` string
 
         .. versionadded:: 1.0.0
@@ -640,8 +842,10 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             This method returns the serialized data rather than a ``(data, errors)`` duple.
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if ``obj`` is invalid.
+        .. versionadded:: 3.27.0
+            Add ``publish_paths`` for field-scoped external serialization.
         """
-        serialized = self.dump(obj, many=many)
+        serialized = self.dump(obj, many=many, publish_paths=publish_paths)
         return self.opts.render_module.dumps(serialized, *args, **kwargs)
 
     def _deserialize(

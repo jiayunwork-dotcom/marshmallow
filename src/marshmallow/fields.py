@@ -653,7 +653,10 @@ class Nested(Field):
         if nested_obj is None:
             return None
         many = schema.many or self.many
-        return schema.dump(nested_obj, many=many)
+        # Internal field allowlist propagated by Schema._serialize for
+        # publish-style dumping; absent on regular dumps.
+        publish_plan = kwargs.pop("_publish_plan", None)
+        return schema.dump(nested_obj, many=many, _publish_plan=publish_plan)
 
     def _test_collection(self, value: typing.Any) -> None:
         many = self.schema.many or self.many

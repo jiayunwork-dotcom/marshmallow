@@ -132,6 +132,73 @@ You can replace nested data with a single value (or flat list of values if ``man
     # }
 
 
+.. _publish-paths:
+
+Publishing only approved fields (``publish_paths``)
+---------------------------------------------------
+
+When the same schema produces both internal and external data, you can
+serialize only a vetted subset of fields for an external response by passing
+``publish_paths`` to `Schema.dump <marshmallow.Schema.dump>` or
+`Schema.dumps <marshmallow.Schema.dumps>`:
+
+.. code-block:: python
+
+    schema = BlogSchema()
+    blog = Blog("Monty's blog", User("Monty"), collaborators=[User("Mick")])
+
+    schema.dump(
+        blog,
+        publish_paths=[
+            ("title",),
+            ("user", "name"),
+            ("user", "registered"),
+            ("collaborators", "name"),
+        ],
+    )
+    # {
+    #     "title": "Monty's blog",
+    #     "user": {"name": "Monty", "registered": True},
+    #     "collaborators": [{"name": "Mick"}],
+    # }
+
+    # Same filtered result, rendered with the schema's render_module:
+    schema.dumps(blog, publish_paths=[("title",), ("user", "name")])
+
+The path contract is strict so that unpublished getters are never touched:
+
+- ``publish_paths`` is a non-empty list; every entry is a non-empty tuple of
+  non-empty strings. Duplicate paths are counted once. Omitting the argument
+  or passing ``None`` serializes all fields as usual.
+- Segments are matched level by level against the output keys that actually
+  participate in dump: a field's ``data_key`` is used when set, otherwise its
+  name. A dot inside a segment is a literal part of the key; paths are
+  tuples, not dot-separated strings.
+- Intermediate segments must be `Nested <marshmallow.fields.Nested>` or
+  `List <marshmallow.fields.List>` of `Nested` fields. A path through a list
+  applies to every item, and list ordering is preserved.
+- The final segment must resolve to exactly a
+  `String <marshmallow.fields.String>`,
+  `Integer <marshmallow.fields.Integer>`, or
+  `Boolean <marshmallow.fields.Boolean>` field. Subclasses such as
+  `UUID <marshmallow.fields.UUID>` or `Email <marshmallow.fields.Email>` are
+  not accepted.
+- The root schema and every schema traversed by the paths must not define a
+  ``pre_dump`` hook or a ``post_dump`` hook with ``pass_original=True``.
+  Other ``post_dump`` hooks run in their original order on the filtered
+  output, with unchanged call counts, return-value handling, and ``many``
+  argument.
+- Any malformed path, unknown segment, disallowed field type, or forbidden
+  hook raises `ValueError` before any input value is read or serialization
+  hook is invoked.
+
+Defaults, missing values, ``None``, list order, and ``many`` follow the
+ordinary rules for the selected fields. Each call builds its own filtering
+plan, so one schema instance can serve concurrent calls with different path
+lists; a hook that calls ``schema.dump(obj)`` without ``publish_paths``
+performs a full, normal serialization.
+
+
 .. _partial-loading:
 
 Partial loading
