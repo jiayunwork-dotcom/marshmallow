@@ -485,6 +485,106 @@ If you only need to validate input data (without deserializing to an object), yo
     print(errors)  # {'email': ['Not a valid email address.']}
 
 
+.. _public_validation_diagnostics:
+
+Public validation diagnostics
+-----------------------------
+
+The default `ValidationError <marshmallow.exceptions.ValidationError>`
+carries a detailed, message-bearing error tree, the raw input, and partially
+converted data. When an application needs a stable, message-free diagnostic
+to return to callers (for example a JSON API error payload), pass
+``public_errors=True`` to `Schema.load <marshmallow.Schema.load>` or
+`Schema.validate <marshmallow.Schema.validate>`:
+
+.. code-block:: python
+
+    from marshmallow import Schema, fields, ValidationError
+
+
+    class UserSchema(Schema):
+        name = fields.Str(data_key="userName")
+        age = fields.Int()
+
+
+    schema = UserSchema()
+
+    try:
+        schema.load({"userName": 123, "age": "not-an-int"}, public_errors=True)
+    except ValidationError as err:
+        print(err.messages)
+        # {'issues': [
+        #     {'path': ['userName'], 'code': 'field'},
+        #     {'path': ['age'], 'code': 'field'},
+        # ]}
+        print(err.args == (err.messages,))  # True
+        print(err.data, err.valid_data)  # None None
+
+    print(schema.validate({"userName": 123}, public_errors=True))
+    # {'issues': [{'path': ['userName'], 'code': 'field'}]}
+
+    print(schema.validate({"userName": "Ada", "age": 30}, public_errors=True))
+    # {}
+
+The diagnostic always has the shape
+``{"issues": [{"path": [...], "code": "..."}]}``. Each issue locates a single
+problem:
+
+- ``path`` is a list of segments from the root of the data **actually
+  validated**. If a ``pre_load`` hook transforms the input, paths are built
+  from its result. Field segments use the field's ``data_key`` when set,
+  otherwise the field name. Elements of a ``many`` collection and of
+  `List <marshmallow.fields.List>` fields are addressed with zero-based
+  indices, even when `class Meta.index_errors <marshmallow.Schema.Meta.index_errors>`
+  is ``False``. The root position is an empty list (``[]``).
+- ``code`` is one of:
+
+  - ``"field"``: a field conversion or field/validator failure (including
+    `@validates <marshmallow.decorators.validates>` methods).
+  - ``"unknown"``: one or more unknown keys were rejected. The issue is
+    recorded on the owning object and does **not** include the rejected key
+    name; several unknown keys at the same object produce a single issue.
+  - ``"schema"``: an object/collection type error at the failing location,
+    or a `pre_load <marshmallow.decorators.pre_load>`,
+    `post_load <marshmallow.decorators.post_load>`, or
+    `@validates_schema <marshmallow.decorators.validates_schema>` callback
+    raising `ValidationError`. The issue is placed at the object or
+    collection the callback acted on (including per-element indices for
+    non-``pass_many`` hooks under ``many``); any paths the callback itself
+    reported are ignored.
+
+- Paths are traversed through `Nested <marshmallow.fields.Nested>` and
+  ``List`` of ``Nested`` fields. `Dict <marshmallow.fields.Dict>` and
+  custom fields are reported only at the field itself; their internal
+  key/value structure is not descended into.
+- Identical ``(path, code)`` pairs are reported only once. Issue order is
+  not part of the contract.
+
+With ``public_errors=True``, a failed `Schema.load <marshmallow.Schema.load>`
+still raises `ValidationError <marshmallow.exceptions.ValidationError>`, but
+its ``messages`` and ``args`` contain only the public diagnostic, its
+``data`` and ``valid_data`` are ``None``, and the exception chain does not
+contain the original detailed validation error. `Schema.validate
+<marshmallow.Schema.validate>` returns the same diagnostic dictionary on
+failure and ``{}`` on success.
+
+Omitting ``public_errors`` or passing ``False`` preserves the historical
+behavior exactly. Passing any other value (including ``None``, ``1``, or
+``"true"``) raises `ValueError`. The flag is evaluated per call and is never
+stored on the schema, so the same schema instance can serve public and
+legacy calls concurrently or be re-entered from a callback without the
+two modes interfering.
+
+Custom `handle_error <Schema.handle_error>` overrides are still invoked at
+every schema level (including nested schemas) with the public exception and
+``data=None``; ``many`` and ``partial`` are passed as usual. Successful
+results and all validation/processing callbacks behave exactly as without
+the flag, including schema validators with
+``skip_on_field_errors=False`` observing partially converted ``Nested`` and
+``List(Nested)`` data. `Schema.loads <marshmallow.Schema.loads>` accepts the
+same ``public_errors`` keyword.
+
+
 "Read-only" and "write-only" fields
 -----------------------------------
 

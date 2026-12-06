@@ -19,6 +19,18 @@ from itertools import zip_longest
 
 from marshmallow import base, class_registry, types
 from marshmallow import fields as ma_fields
+from marshmallow._public import (
+    CODE_FIELD,
+    CODE_SCHEMA,
+    CODE_UNKNOWN,
+    PublicBook,
+    PublicCtx,
+    current_public_ctx,
+    is_reported,
+    mark_public_exception,
+    public_field_scope,
+    validate_public_errors_flag,
+)
 from marshmallow.decorators import (
     POST_DUMP,
     POST_LOAD,
@@ -697,7 +709,16 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
     ##### Serialization/Deserialization API #####
 
     @staticmethod
-    def _call_and_store(getter_func, data, *, field_name, error_store, index=None):
+    def _call_and_store(
+        getter_func,
+        data,
+        *,
+        field_name,
+        error_store,
+        index=None,
+        public_book: PublicBook | None = None,
+        public_path: tuple[typing.Any, ...] | None = None,
+    ):
         """Call ``getter_func`` with ``data`` as its argument, and store any `ValidationErrors`.
 
         :param getter_func: Function for getting the serialized/deserialized
@@ -706,11 +727,22 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         :param field_name: Field name.
         :param index: Index of the item being validated, if validating a collection,
             otherwise `None`.
+        :param public_book: When a public diagnostic run is active, the shared
+            issue collector.
+        :param public_path: Full root-relative path at which a failure of this
+            field should be recorded as a ``field`` issue. Errors already
+            recorded deeper by container fields are skipped via their marker.
         """
         try:
             value = getter_func(data)
         except ValidationError as error:
             error_store.store_error(error.messages, field_name, index=index)
+            if (
+                public_book is not None
+                and public_path is not None
+                and not is_reported(error)
+            ):
+                public_book.add(public_path, CODE_FIELD)
             # When a Nested field fails validation, the marshalled data is stored
             # on the ValidationError's valid_data attribute
             return error.valid_data or missing
@@ -860,6 +892,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         partial=None,
         unknown=RAISE,
         index=None,
+        _pub: PublicCtx | None = None,
     ) -> typing.Any | list[typing.Any]:
         """Deserialize ``data``.
 
@@ -874,6 +907,8 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
         :param index: Index of the item being serialized (for storing errors) if
             serializing a collection, otherwise `None`.
+        :param _pub: Internal public-diagnostics context locating this object
+            from the root of the outermost public call.
         :return: The deserialized data as `dict_class` instance or list of `dict_class`
         instances if `many` is `True`.
         """
@@ -882,6 +917,8 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         if many:
             if not is_collection(data):
                 error_store.store_error([self.error_messages["type"]], index=index)
+                if _pub is not None:
+                    _pub.add((), CODE_SCHEMA)
                 ret_l = []
             else:
                 ret_l = [
@@ -892,6 +929,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                         partial=partial,
                         unknown=unknown,
                         index=idx,
+                        _pub=_pub.child(idx) if _pub is not None else None,
                     )
                     for idx, d in enumerate(data)
                 ]
@@ -900,6 +938,8 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         # Check data is a dict
         if not isinstance(data, Mapping):
             error_store.store_error([self.error_messages["type"]], index=index)
+            if _pub is not None:
+                _pub.add((), CODE_SCHEMA)
         else:
             partial_is_collection = is_collection(partial)
             for attr_name, field_obj in self.load_fields.items():
@@ -935,13 +975,17 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                         **d_kwargs,
                     )
 
-                value = self._call_and_store(
-                    getter_func=getter,
-                    data=raw_value,
-                    field_name=field_name,
-                    error_store=error_store,
-                    index=index,
-                )
+                field_pub = _pub.child(field_name) if _pub is not None else None
+                with public_field_scope(field_pub):
+                    value = self._call_and_store(
+                        getter_func=getter,
+                        data=raw_value,
+                        field_name=field_name,
+                        error_store=error_store,
+                        index=index,
+                        public_book=_pub.book if _pub is not None else None,
+                        public_path=field_pub.prefix if field_pub is not None else None,
+                    )
                 if value is not missing:
                     key = field_obj.attribute or attr_name
                     set_value(ret_d, key, value)
@@ -960,6 +1004,10 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                             key,
                             (index if index_errors else None),
                         )
+                        if _pub is not None:
+                            # Record at the owning object only; the rejected key
+                            # name is intentionally not part of the public path.
+                            _pub.add((), CODE_UNKNOWN)
         return ret_d
 
     def load(
@@ -972,6 +1020,8 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: str | None = None,
+        public_errors: bool = False,
+        _public_ctx: PublicCtx | None = None,
     ):
         """Deserialize a data structure to an object defined by this Schema's fields.
 
@@ -985,6 +1035,14 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param public_errors: When `True`, a failure raises a
+            :exc:`ValidationError` whose ``messages`` (and ``args``) are the
+            public diagnostic ``{"issues": [{"path": [...], "code": ...}]}``
+            instead of the detailed, message-bearing error tree. The raised
+            exception has ``data`` and ``valid_data`` set to `None` and does
+            not chain the original validation error. When omitted or `False`,
+            the historical behavior is unchanged. Any non-boolean value
+            raises `ValueError`.
         :return: Deserialized data
 
         .. versionadded:: 1.0.0
@@ -992,9 +1050,17 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             This method returns the deserialized data rather than a ``(data, errors)`` duple.
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if invalid data are passed.
+        .. versionadded:: 3.27.0
+            Add the ``public_errors`` keyword for path-based public diagnostics.
         """
         return self._do_load(
-            data, many=many, partial=partial, unknown=unknown, postprocess=True
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            postprocess=True,
+            public_errors=public_errors,
+            _public_ctx=_public_ctx,
         )
 
     def loads(
@@ -1004,6 +1070,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: str | None = None,
+        public_errors: bool = False,
         **kwargs,
     ):
         """Same as :meth:`load`, except it uses `marshmallow.Schema.Meta.render_module` to deserialize
@@ -1019,6 +1086,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param public_errors: Forwarded to :meth:`load`; see its documentation.
         :return: Deserialized data
 
         .. versionadded:: 1.0.0
@@ -1026,9 +1094,17 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             This method returns the deserialized data rather than a ``(data, errors)`` duple.
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if invalid data are passed.
+        .. versionadded:: 3.27.0
+            Add the ``public_errors`` keyword.
         """
         data = self.opts.render_module.loads(json_data, **kwargs)
-        return self.load(data, many=many, partial=partial, unknown=unknown)
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            public_errors=public_errors,
+        )
 
     def _run_validator(
         self,
@@ -1041,6 +1117,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         partial: bool | types.StrSequenceOrSet | None,
         pass_original: bool,
         index: int | None = None,
+        _pub: PublicCtx | None = None,
     ):
         try:
             if pass_original:  # Pass original, raw data (before unmarshalling)
@@ -1068,6 +1145,11 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                 else:
                     data_key = field_name
             error_store.store_error(err.messages, data_key, index=index)
+            if _pub is not None:
+                # The callback's own reported paths are intentionally ignored;
+                # locate the issue at the object/collection it acted on.
+                location = _pub.prefix + ((index,) if index is not None else ())
+                _pub.book.add(location, CODE_SCHEMA)
 
     def validate(
         self,
@@ -1078,7 +1160,8 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         *,
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
-    ) -> dict[str, list[str]]:
+        public_errors: bool = False,
+    ) -> dict[str, typing.Any]:
         """Validate `data` against the schema, returning a dictionary of
         validation errors.
 
@@ -1089,14 +1172,27 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             any fields declared. Propagates down to ``Nested`` fields as well. If
             its value is an iterable, only missing fields listed in that iterable
             will be ignored. Use dot delimiters to specify nested fields.
-        :return: A dictionary of validation errors.
+        :param public_errors: When `True`, return the public diagnostic
+            ``{"issues": [{"path": [...], "code": ...}]}`` on failure instead
+            of the detailed error mapping; return ``{}`` when validation
+            succeeds. When omitted or `False`, the historical detailed error
+            dictionary is returned. Any non-boolean value raises `ValueError`.
+        :return: A dictionary of validation errors (or the public diagnostic).
 
         .. versionadded:: 1.1.0
+        .. versionadded:: 3.27.0
+            Add the ``public_errors`` keyword for path-based public diagnostics.
         """
         try:
-            self._do_load(data, many=many, partial=partial, postprocess=False)
+            self._do_load(
+                data,
+                many=many,
+                partial=partial,
+                postprocess=False,
+                public_errors=public_errors,
+            )
         except ValidationError as exc:
-            return typing.cast(dict[str, list[str]], exc.messages)
+            return typing.cast(dict[str, typing.Any], exc.messages)
         return {}
 
     ##### Private Helpers #####
@@ -1112,6 +1208,8 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: str | None = None,
         postprocess: bool = True,
+        public_errors: bool = False,
+        _public_ctx: PublicCtx | None = None,
     ):
         """Deserialize `data`, returning the deserialized result.
         This method is private API.
@@ -1127,8 +1225,12 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
         :param postprocess: Whether to run post_load methods..
+        :param public_errors: Opt into the path-based public diagnostic report.
+        :param _public_ctx: Internal propagation context for nested container
+            fields participating in an outer public run.
         :return: Deserialized data
         """
+        validate_public_errors_flag(public_errors)
         error_store = ErrorStore()
         errors: dict[str, list[str]] = {}
         many = self.many if many is None else bool(many)
@@ -1139,70 +1241,139 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         )
         if partial is None:
             partial = self.partial
-        # Run preprocessors
-        if self._hooks[PRE_LOAD]:
-            try:
-                processed_data = self._invoke_load_processors(
-                    PRE_LOAD, data, many=many, original_data=data, partial=partial
-                )
-            except ValidationError as err:
-                errors = err.normalized_messages()
-                result: list | dict | None = None
+
+        if public_errors:
+            # Outermost public call: a fresh, per-call issue book rooted at [].
+            pub = PublicCtx()
+            # Publish the context for any code reading the carrier directly and
+            # to give the call a well-defined ambient value; reset on exit.
+            pub_token = current_public_ctx.set(pub)
+        elif _public_ctx is not None:
+            # A Nested/List container field is propagating an outer public run.
+            pub = _public_ctx
+            pub_token = None
+        elif current_public_ctx.get() is not None:
+            # Legacy call re-entered from inside a public run's callback:
+            # shield it from the ambient public context so this call and its
+            # nested fields keep producing detailed errors.
+            pub = None
+            pub_token = current_public_ctx.set(None)
         else:
-            processed_data = data
-        if not errors:
-            # Deserialize data
-            result = self._deserialize(
-                processed_data,
-                error_store=error_store,
-                many=many,
-                partial=partial,
-                unknown=unknown,
-            )
-            # Run field-level validation
-            self._invoke_field_validators(
-                error_store=error_store, data=result, many=many
-            )
-            # Run schema-level validation
-            if self._hooks[VALIDATES_SCHEMA]:
-                field_errors = bool(error_store.errors)
-                self._invoke_schema_validators(
-                    error_store=error_store,
-                    pass_many=True,
-                    data=result,
-                    original_data=data,
-                    many=many,
-                    partial=partial,
-                    field_errors=field_errors,
-                )
-                self._invoke_schema_validators(
-                    error_store=error_store,
-                    pass_many=False,
-                    data=result,
-                    original_data=data,
-                    many=many,
-                    partial=partial,
-                    field_errors=field_errors,
-                )
-            errors = error_store.errors
-            # Run post processors
-            if not errors and postprocess and self._hooks[POST_LOAD]:
+            pub = None
+            pub_token = None
+
+        try:
+            # Run preprocessors
+            if self._hooks[PRE_LOAD]:
                 try:
-                    result = self._invoke_load_processors(
-                        POST_LOAD,
-                        result,
+                    processed_data = self._invoke_load_processors(
+                        PRE_LOAD,
+                        data,
                         many=many,
                         original_data=data,
                         partial=partial,
+                        _pub=pub,
                     )
                 except ValidationError as err:
                     errors = err.normalized_messages()
-        if errors:
-            exc = ValidationError(errors, data=data, valid_data=result)
-            self.handle_error(exc, data, many=many, partial=partial)
-            raise exc
+                    result: list | dict | None = None
+            else:
+                processed_data = data
+            if not errors:
+                # Deserialize data
+                result = self._deserialize(
+                    processed_data,
+                    error_store=error_store,
+                    many=many,
+                    partial=partial,
+                    unknown=unknown,
+                    _pub=pub,
+                )
+                # Run field-level validation
+                self._invoke_field_validators(
+                    error_store=error_store, data=result, many=many, _pub=pub
+                )
+                # Run schema-level validation
+                if self._hooks[VALIDATES_SCHEMA]:
+                    field_errors = bool(error_store.errors)
+                    self._invoke_schema_validators(
+                        error_store=error_store,
+                        pass_many=True,
+                        data=result,
+                        original_data=data,
+                        many=many,
+                        partial=partial,
+                        field_errors=field_errors,
+                        _pub=pub,
+                    )
+                    self._invoke_schema_validators(
+                        error_store=error_store,
+                        pass_many=False,
+                        data=result,
+                        original_data=data,
+                        many=many,
+                        partial=partial,
+                        field_errors=field_errors,
+                        _pub=pub,
+                    )
+                errors = error_store.errors
+                # Run post processors
+                if not errors and postprocess and self._hooks[POST_LOAD]:
+                    try:
+                        result = self._invoke_load_processors(
+                            POST_LOAD,
+                            result,
+                            many=many,
+                            original_data=data,
+                            partial=partial,
+                            _pub=pub,
+                        )
+                    except ValidationError as err:
+                        errors = err.normalized_messages()
+            if errors:
+                self._raise_load_error(
+                    errors,
+                    data=data,
+                    result=result,
+                    many=many,
+                    partial=partial,
+                    pub=pub,
+                )
 
-        return result
+            return result
+        finally:
+            if pub_token is not None:
+                current_public_ctx.reset(pub_token)
+
+    def _raise_load_error(
+        self,
+        errors: dict[str, typing.Any],
+        *,
+        data: typing.Any,
+        result: typing.Any,
+        many: bool,
+        partial: bool | types.StrSequenceOrSet | None,
+        pub: PublicCtx | None,
+    ) -> typing.NoReturn:
+        """Build the terminal `ValidationError`, call ``handle_error``, raise.
+
+        In a public run the exception carries only the scoped public
+        diagnostic (``data``/``valid_data`` are ``None`` and the chain is cut);
+        the partially converted result travels on a private attribute so
+        nested propagation and ``skip_on_field_errors=False`` validators keep
+        working. Legacy runs keep the detailed error tree and raw input.
+        """
+        if pub is not None:
+            # Each schema level reports the issues in its own subtree; the
+            # root context has an empty prefix and gets the whole book.
+            issues = pub.book.within(pub.prefix)
+            exc = ValidationError({"issues": issues}, data=None, valid_data=None)
+            mark_public_exception(exc, result)
+            self.handle_error(exc, None, many=many, partial=partial)
+            raise exc from None
+        exc = ValidationError(errors, data=data, valid_data=result)
+        self.handle_error(exc, data, many=many, partial=partial)
+        raise exc
 
     def _normalize_nested_options(self) -> None:
         """Apply then flatten nested schema options.
@@ -1370,6 +1541,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         many: bool,
         original_data,
         partial: bool | types.StrSequenceOrSet | None,
+        _pub: PublicCtx | None = None,
     ):
         # This has to invert the order of the dump processors, so run the pass_many
         # processors first.
@@ -1380,6 +1552,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             many=many,
             original_data=original_data,
             partial=partial,
+            _pub=_pub,
         )
         return self._invoke_processors(
             tag,
@@ -1388,9 +1561,17 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             many=many,
             original_data=original_data,
             partial=partial,
+            _pub=_pub,
         )
 
-    def _invoke_field_validators(self, *, error_store: ErrorStore, data, many: bool):
+    def _invoke_field_validators(
+        self,
+        *,
+        error_store: ErrorStore,
+        data,
+        many: bool,
+        _pub: PublicCtx | None = None,
+    ):
         for attr_name, _, validator_kwargs in self._hooks[VALIDATES]:
             validator = getattr(self, attr_name)
             field_name = validator_kwargs["field_name"]
@@ -1418,6 +1599,12 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                             field_name=data_key,
                             error_store=error_store,
                             index=(idx if self.opts.index_errors else None),
+                            public_book=_pub.book if _pub is not None else None,
+                            public_path=(
+                                (*_pub.prefix, idx, data_key)
+                                if _pub is not None
+                                else None
+                            ),
                         )
                         if validated_value is missing:
                             item.pop(field_name, None)
@@ -1432,6 +1619,10 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                         data=value,
                         field_name=data_key,
                         error_store=error_store,
+                        public_book=_pub.book if _pub is not None else None,
+                        public_path=(
+                            (*_pub.prefix, data_key) if _pub is not None else None
+                        ),
                     )
                     if validated_value is missing:
                         data.pop(field_name, None)
@@ -1446,6 +1637,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         many: bool,
         partial: bool | types.StrSequenceOrSet | None,
         field_errors: bool = False,
+        _pub: PublicCtx | None = None,
     ):
         for attr_name, hook_many, validator_kwargs in self._hooks[VALIDATES_SCHEMA]:
             if hook_many != pass_many:
@@ -1466,6 +1658,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                         partial=partial,
                         index=idx,
                         pass_original=pass_original,
+                        _pub=_pub,
                     )
             else:
                 self._run_validator(
@@ -1476,6 +1669,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
                     many=many,
                     pass_original=pass_original,
                     partial=partial,
+                    _pub=_pub,
                 )
 
     def _invoke_processors(
@@ -1486,6 +1680,7 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
         data,
         many: bool,
         original_data=None,
+        _pub: PublicCtx | None = None,
         **kwargs,
     ):
         for attr_name, hook_many, processor_kwargs in self._hooks[tag]:
@@ -1496,17 +1691,44 @@ class Schema(base.SchemaABC, metaclass=SchemaMeta):
             pass_original = processor_kwargs.get("pass_original", False)
 
             if many and not pass_many:
+                # Invoke item by item so a failing callback can be located at
+                # its zero-based element index in public diagnostics.
+                processed: list[typing.Any] = []
                 if pass_original:
-                    data = [
-                        processor(item, original, many=many, **kwargs)
-                        for item, original in zip_longest(data, original_data)
-                    ]
+                    for idx, (item, original) in enumerate(
+                        zip_longest(data, original_data)
+                    ):
+                        try:
+                            processed.append(
+                                processor(item, original, many=many, **kwargs)
+                            )
+                        except ValidationError:
+                            if _pub is not None:
+                                _pub.book.add((*_pub.prefix, idx), CODE_SCHEMA)
+                            raise
                 else:
-                    data = [processor(item, many=many, **kwargs) for item in data]
+                    for idx, item in enumerate(data):
+                        try:
+                            processed.append(processor(item, many=many, **kwargs))
+                        except ValidationError:
+                            if _pub is not None:
+                                _pub.book.add((*_pub.prefix, idx), CODE_SCHEMA)
+                            raise
+                data = processed
             elif pass_original:
-                data = processor(data, original_data, many=many, **kwargs)
+                try:
+                    data = processor(data, original_data, many=many, **kwargs)
+                except ValidationError:
+                    if _pub is not None:
+                        _pub.book.add(_pub.prefix, CODE_SCHEMA)
+                    raise
             else:
-                data = processor(data, many=many, **kwargs)
+                try:
+                    data = processor(data, many=many, **kwargs)
+                except ValidationError:
+                    if _pub is not None:
+                        _pub.book.add(_pub.prefix, CODE_SCHEMA)
+                    raise
         return data
 
 

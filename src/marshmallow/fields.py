@@ -14,6 +14,15 @@ import warnings
 from collections.abc import Mapping as _Mapping
 
 from marshmallow import class_registry, types, utils, validate
+from marshmallow._public import (
+    CODE_FIELD,
+    current_public_ctx,
+    is_public_exception,
+    is_reported,
+    mark_reported,
+    public_exception_valid_data,
+    public_field_scope,
+)
 from marshmallow.base import FieldABC
 from marshmallow.exceptions import (
     FieldInstanceResolutionError,
@@ -666,12 +675,33 @@ class Nested(Field):
     def _load(
         self, value: typing.Any, partial: bool | types.StrSequenceOrSet | None = None
     ):
+        public_ctx = current_public_ctx.get()
         try:
-            valid_data = self.schema.load(value, unknown=self.unknown, partial=partial)
+            if public_ctx is not None:
+                valid_data = self.schema.load(
+                    value,
+                    unknown=self.unknown,
+                    partial=partial,
+                    _public_ctx=public_ctx,
+                )
+            else:
+                valid_data = self.schema.load(
+                    value, unknown=self.unknown, partial=partial
+                )
         except ValidationError as error:
-            raise ValidationError(
-                error.messages, valid_data=error.valid_data
-            ) from error
+            if is_public_exception(error):
+                # The nested level produced a public diagnostic exception.
+                # Carry its scoped issues upward (the parent's collector owns
+                # the root-relative report) and preserve the partially
+                # converted data through the legacy valid_data channel.
+                wrapped = ValidationError(
+                    error.messages,
+                    valid_data=public_exception_valid_data(error),
+                )
+                mark_reported(wrapped)
+            else:
+                wrapped = ValidationError(error.messages, valid_data=error.valid_data)
+            raise wrapped from error
         return valid_data
 
     def _deserialize(
@@ -805,17 +835,31 @@ class List(Field):
         if not utils.is_collection(value):
             raise self.make_error("invalid")
 
+        public_ctx = current_public_ctx.get()
         result = []
         errors = {}
         for idx, each in enumerate(value):
-            try:
-                result.append(self.inner.deserialize(each, **kwargs))
-            except ValidationError as error:
-                if error.valid_data is not None:
-                    result.append(error.valid_data)
-                errors.update({idx: error.messages})
+            element_ctx = public_ctx.child(idx) if public_ctx is not None else None
+            with public_field_scope(element_ctx):
+                try:
+                    result.append(self.inner.deserialize(each, **kwargs))
+                except ValidationError as error:
+                    if error.valid_data is not None:
+                        result.append(error.valid_data)
+                    errors.update({idx: error.messages})
+                    if element_ctx is not None and not is_reported(error):
+                        # Scalar and Dict/custom inner failures collapse to the
+                        # zero-based element position. Nested/List containers
+                        # have already recorded their own deeper issues.
+                        element_ctx.add((), CODE_FIELD)
         if errors:
-            raise ValidationError(errors, valid_data=result)
+            raised = ValidationError(errors, valid_data=result)
+            if public_ctx is not None:
+                # The element locations are represented by the public book;
+                # prevent the enclosing schema from adding a coarse issue at
+                # the bare List field path.
+                mark_reported(raised)
+            raise raised
         return result
 
 
